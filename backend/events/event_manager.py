@@ -50,16 +50,17 @@ class EventManager:
 
         try:
             from backend.database.database import SessionLocal
-            from backend.database.system_settings_crud import get_cooldown_for_type
+            from backend.database.system_settings_crud import get_cooldown_map
 
-            def lookup(event_type: str) -> int:
-                db = SessionLocal()
-                try:
-                    return get_cooldown_for_type(db, event_type)
-                finally:
-                    db.close()
-
-            return lookup
+            db = SessionLocal()
+            try:
+                cooldowns = get_cooldown_map(db)
+            finally:
+                db.close()
+            default = settings.ALERT_COOLDOWN_SECONDS
+            return lambda event_type, _c=cooldowns, _d=default: int(
+                _c.get(event_type, _d)
+            )
         except Exception:
             return lambda _event_type: settings.ALERT_COOLDOWN_SECONDS
 

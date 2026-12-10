@@ -19,13 +19,18 @@ class FireSmokeDetector(BaseDetector):
             else settings.CONFIDENCE_THRESHOLD
         )
         self.using_custom_weights = CUSTOM_WEIGHTS.exists()
-        weights = str(CUSTOM_WEIGHTS) if self.using_custom_weights else "yolo11n.pt"
-        if not self.using_custom_weights:
-            print(f"[FireSmokeDetector] Missing {CUSTOM_WEIGHTS}; using stock YOLO.")
-        self.model = YOLO(weights)
+        self.available = self.using_custom_weights
+        self.mode = "custom" if self.using_custom_weights else "disabled"
+        if self.using_custom_weights:
+            self.model = YOLO(str(CUSTOM_WEIGHTS))
+        else:
+            # No fire/smoke weights: stay disabled and skip loading the stock
+            # model entirely — detection returns [] and no memory is wasted.
+            self.model = None
+            print(f"[FireSmokeDetector] Missing {CUSTOM_WEIGHTS}; detector disabled.")
 
     def detect(self, frame) -> List[Detection]:
-        if not self.using_custom_weights:
+        if not self.available:
             return []
         results = self.model(frame, verbose=False)[0]
         detections = []

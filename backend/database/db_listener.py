@@ -14,7 +14,8 @@ def save_event_to_db(event: SecurityEvent) -> None:
 
     db = SessionLocal()
     try:
-        create_event(db, event)
+        row = create_event(db, event)
+        event.event_id = row.id  # let later listeners reference the incident
     except Exception:
         logger.exception("Failed to persist security event %s", event.event_type)
         raise

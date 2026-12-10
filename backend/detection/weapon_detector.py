@@ -18,20 +18,21 @@ class WeaponDetector(BaseDetector):
             else settings.WEAPON_CONFIDENCE_THRESHOLD
         )
         self.using_custom_weights = settings.WEAPON_MODEL_PATH.exists()
-        weights = (
-            str(settings.WEAPON_MODEL_PATH)
-            if self.using_custom_weights
-            else "yolo11n.pt"
-        )
-        if not self.using_custom_weights:
+        self.available = self.using_custom_weights
+        self.mode = "custom" if self.using_custom_weights else "disabled"
+        if self.using_custom_weights:
+            self.model = YOLO(str(settings.WEAPON_MODEL_PATH))
+        else:
+            # No weapon weights: stay disabled and skip loading the stock
+            # model entirely — detection returns [] and no memory is wasted.
+            self.model = None
             print(
                 f"[WeaponDetector] Missing {settings.WEAPON_MODEL_PATH}; "
                 "weapon detection disabled."
             )
-        self.model = YOLO(weights)
 
     def detect(self, frame) -> List[Detection]:
-        if not self.using_custom_weights:
+        if not self.available:
             return []
         # Run overlapping crops as well as the full frame.  Weapons at the
         # edges of a group become very small when the whole image is resized

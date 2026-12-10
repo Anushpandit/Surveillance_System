@@ -11,12 +11,45 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
+# Secrets that must never be accepted as a JWT signing key.  Includes every
+# placeholder shipped in .env.example and older versions of this project.
+_INSECURE_JWT_SECRETS = {
+    "",
+    "CHANGE_ME_IN_PRODUCTION",
+    "CHANGE_ME_IN_PRODUCTION_dev_only_secret",
+    "your-secret-key",
+    "your_secret_key_here",
+    "secret",
+    "changeme",
+}
+JWT_SECRET_MIN_LENGTH = 32
+
+
+def _load_jwt_secret() -> str:
+    """Return a validated JWT signing secret or abort startup.
+
+    The application must never run with a missing, placeholder, or weak
+    signing key: any such key lets anyone forge admin tokens, which is worse
+    than refusing to boot.
+    """
+    secret = os.getenv("JWT_SECRET_KEY", "")
+    if secret in _INSECURE_JWT_SECRETS:
+        raise RuntimeError(
+            "JWT_SECRET_KEY is missing or set to an insecure placeholder. "
+            "Set a strong random secret (>= 32 characters) in .env, e.g. "
+            'python -c "import secrets; print(secrets.token_hex(32))"'
+        )
+    if len(secret) < JWT_SECRET_MIN_LENGTH:
+        raise RuntimeError(
+            f"JWT_SECRET_KEY is too short "
+            f"({len(secret)} chars; minimum {JWT_SECRET_MIN_LENGTH})."
+        )
+    return secret
+
 
 class Settings:
     # --- Authentication ---
-    JWT_SECRET_KEY: str = os.getenv(
-        "JWT_SECRET_KEY", "CHANGE_ME_IN_PRODUCTION_dev_only_secret"
-    )
+    JWT_SECRET_KEY: str = _load_jwt_secret()
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(
         os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60 * 24)
     )

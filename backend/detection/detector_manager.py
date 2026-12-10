@@ -79,3 +79,24 @@ class DetectorManager:
 
     def draw_all(self, frame, detections: List[Detection]):
         return self.fire_smoke.draw_detections(frame, detections)
+
+    def status(self) -> dict:
+        """Report per-detector availability and operating mode."""
+        return {
+            "fire_smoke": {
+                "available": self.fire_smoke.available,
+                "mode": self.fire_smoke.mode,
+            },
+            "weapon": {
+                "available": self.weapon.available,
+                "mode": self.weapon.mode,
+            },
+            "violence": {
+                "available": self.violence.available,
+                "mode": self.violence.mode,
+            },
+            "accident": {
+                "available": self.accident.available,
+                "mode": self.accident.mode,
+            },
+        }
