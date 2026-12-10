@@ -148,8 +148,13 @@ def processed_mjpeg_frames(stream, source: str, target_fps: float = None):
             try:
                 detections = detector_manager.detect_all(frame)
                 if detections:
-                    _event_manager.process_detections(frame, detections, source=source)
                     frame = detector_manager.draw_all(frame, detections)
+                    _event_manager.process_detections(
+                        frame,
+                        detections,
+                        source=source,
+                        annotated_frame=frame,
+                    )
             except Exception as exc:
                 # Detection failure must not terminate the video stream.
                 print(f"[Detection] Failed to process {source}: {exc}")
@@ -336,8 +341,13 @@ async def video_feed_uploaded(
         try:
             detections = get_detector_manager().detect_all(frame)
             if detections:
-                _event_manager.process_detections(frame, detections, source=filename)
                 frame = get_detector_manager().draw_all(frame, detections)
+                _event_manager.process_detections(
+                    frame,
+                    detections,
+                    source=filename,
+                    annotated_frame=frame,
+                )
         except Exception as exc:
             print(f"[Detection] Failed to process image {filename}: {exc}")
 

@@ -197,10 +197,13 @@ class MonitoredSource:
                     try:
                         detections = self._detector_manager.detect_all(frame)
                         if detections and self._event_manager is not None:
-                            self._event_manager.process_detections(
-                                frame, detections, source=self.source_label
-                            )
                             frame = self._detector_manager.draw_all(frame, detections)
+                            self._event_manager.process_detections(
+                                frame,
+                                detections,
+                                source=self.source_label,
+                                annotated_frame=frame,
+                            )
                     except Exception as exc:
                         # Detection failure must not terminate the stream.
                         print(

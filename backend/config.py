@@ -66,11 +66,14 @@ class Settings:
 
     # --- Detection ---
     CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", 0.6))
-    # The weapon model is trained as a single-class detector.  Its current
-    # weights produce useful detections below 0.01 confidence, so using the
-    # generic 0.25 cutoff would silently hide weapons.
+    # Keep a low candidate threshold so weapon evidence can disambiguate
+    # accident-model false positives.  Event/Telegram filtering uses the
+    # separate alert threshold below.
     WEAPON_CONFIDENCE_THRESHOLD: float = float(
         os.getenv("WEAPON_CONFIDENCE_THRESHOLD", 0.0015)
+    )
+    WEAPON_ALERT_CONFIDENCE_THRESHOLD: float = float(
+        os.getenv("WEAPON_ALERT_CONFIDENCE_THRESHOLD", 0.05)
     )
     # The accident model is trained on a harder, scene-level dataset and
     # commonly produces useful detections just below the global threshold.

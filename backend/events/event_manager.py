@@ -18,10 +18,25 @@ class EventManager:
     def add_listener(self, callback: Callable[[SecurityEvent], None]):
         self._listeners.append(callback)
 
-    def process_detections(self, frame, detections: List[Detection], source: str):
+    def process_detections(
+        self,
+        frame,
+        detections: List[Detection],
+        source: str,
+        annotated_frame=None,
+    ):
         confirmed_events = []
         cooldown_lookup = self._get_cooldown_lookup()
+        event_frame = annotated_frame if annotated_frame is not None else frame
         for detection in detections:
+            # Low-confidence weapon candidates are still useful to the
+            # detector manager when resolving weapon-versus-accident
+            # ambiguity, but they must not become persisted events or alerts.
+            if (
+                detection.event_type == "weapon"
+                and detection.confidence < settings.WEAPON_ALERT_CONFIDENCE_THRESHOLD
+            ):
+                continue
             if not self.debouncer.should_fire(
                 source,
                 detection.event_type,
@@ -29,8 +44,7 @@ class EventManager:
             ):
                 continue
 
-            annotated_frame = self._annotate_single(frame, detection)
-            screenshot_filename = save_screenshot(annotated_frame, detection.event_type)
+            screenshot_filename = save_screenshot(event_frame, detection.event_type)
             event = SecurityEvent(
                 event_type=detection.event_type,
                 confidence=detection.confidence,

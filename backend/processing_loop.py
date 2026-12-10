@@ -23,6 +23,12 @@ def run_surveillance(source, source_label: str):
                 continue
             detections = manager.detect_all(frame)
             if detections:
-                event_manager.process_detections(frame, detections, source_label)
+                frame = manager.draw_all(frame, detections)
+                event_manager.process_detections(
+                    frame,
+                    detections,
+                    source_label,
+                    annotated_frame=frame,
+                )
     finally:
         stream.release()
