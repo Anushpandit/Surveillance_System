@@ -21,6 +21,8 @@ class AccidentDetector(BaseDetector):
             else settings.ACCIDENT_CONFIDENCE_THRESHOLD
         )
         self.using_custom_weights = settings.ACCIDENT_MODEL_PATH.exists()
+        self.available = True  # heuristic fallback keeps this detector live
+        self.mode = "custom" if self.using_custom_weights else "heuristic"
         weights = (
             str(settings.ACCIDENT_MODEL_PATH)
             if self.using_custom_weights

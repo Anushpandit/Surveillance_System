@@ -8,27 +8,34 @@ responds correctly. Later phases will add video streaming, detection,
 DB, and Telegram routes on top of this skeleton.
 """
 import logging
-import threading
 import time
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import Depends, FastAPI, UploadFile, File, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 from backend.config import settings
+from backend.auth.dependencies import get_current_user_media, require_admin
+from backend.auth.models import UserModel
 from backend.auth.routes import router as auth_router
 from backend.database.database import init_db
 from backend.database.db_listener import save_event_to_db
 from backend.database.routes import router as events_router
 from backend.database.settings_routes import router as settings_router
 from backend.database.camera_routes import router as cameras_router
-from backend.detection.detector_manager import DetectorManager
-from backend.events.event_manager import EventManager
+from backend.detection.shared import detector_status, get_detector_manager
+from backend.events.shared import shared_event_manager as _event_manager
 from backend.telegram_bot.alert_sender import send_telegram_alert
-from backend.utils.video_stream import VideoStream, WebcamManager
+from backend.utils.video_stream import (
+    CameraStreamManager,
+    VideoStream,
+    WebcamManager,
+    resolve_source,
+)
 from backend.utils.upload_handler import (
     ALLOWED_IMAGE_EXTENSIONS,
+    enforce_upload_rate_limit,
     save_uploaded_file,
     list_uploaded_files,
 )
@@ -37,19 +44,29 @@ app = FastAPI(
     title="AI-Driven Intelligent Surveillance System",
     description="Real-time threat detection with Telegram alerts",
     version="0.1.0",
+    # Interactive API docs expose the entire attack surface — only enable
+    # them in development mode.
+    docs_url="/docs" if settings.DEBUG else None,
+    redoc_url="/redoc" if settings.DEBUG else None,
+    openapi_url="/openapi.json" if settings.DEBUG else None,
 )
 
 logging.basicConfig(level=logging.INFO)
 
-# Serve screenshots and uploaded media. Frontend assets are mounted separately
-# so the existing /static URLs remain backwards compatible.
-app.mount("/static", StaticFiles(directory=str(settings.BASE_DIR / "static")), name="static")
-app.mount("/media", StaticFiles(directory=str(settings.BASE_DIR / "static")), name="media")
+# Frontend assets are public static files. Surveillance media (screenshots,
+# uploads) is NOT mounted statically — it is served through the authenticated
+# /api/media/ route below so evidence cannot be fetched anonymously.
 app.mount(
     "/assets",
     StaticFiles(directory=str(settings.BASE_DIR / "frontend" / "static")),
     name="assets",
 )
+
+# Evidence media directories served through authenticated /api/media/ route.
+_MEDIA_DIRS = {
+    "screenshots": settings.SCREENSHOTS_DIR,
+    "uploads": settings.UPLOADS_DIR,
+}
 
 
 @app.middleware("http")
@@ -61,19 +78,6 @@ async def disable_asset_cache(request: Request, call_next):
     return response
 
 templates = Jinja2Templates(directory=str(settings.BASE_DIR / "frontend" / "templates"))
-
-_detector_manager = None
-_detector_manager_lock = threading.Lock()
-_event_manager = EventManager()
-
-
-def get_detector_manager():
-    """Load the expensive detection models once, on the first stream request."""
-    global _detector_manager
-    with _detector_manager_lock:
-        if _detector_manager is None:
-            _detector_manager = DetectorManager()
-        return _detector_manager
 
 
 def log_security_event(event):
@@ -90,8 +94,39 @@ _event_manager.add_listener(send_telegram_alert)
 
 @app.on_event("startup")
 def on_startup():
-    """Initialize the database schema before serving requests."""
+    """Initialize the database schema and start active camera monitoring."""
     init_db()
+    _start_active_camera_workers()
+
+
+@app.on_event("shutdown")
+def on_shutdown():
+    """Release camera and webcam capture resources on shutdown."""
+    CameraStreamManager.stop_all()
+    WebcamManager.release()
+
+
+def _start_active_camera_workers():
+    """Launch monitored workers for every active configured camera."""
+    from backend.database.camera_crud import list_cameras
+    from backend.database.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        cameras = [c for c in list_cameras(db) if c.active]
+    finally:
+        db.close()
+    for camera in cameras:
+        try:
+            CameraStreamManager.get_worker(
+                camera.id,
+                resolve_source(camera.source),
+                source_label=camera.name or f"camera:{camera.id}",
+                detector_manager=get_detector_manager(),
+                event_manager=_event_manager,
+            )
+        except Exception as exc:
+            print(f"[Cameras] Could not start camera {camera.id}: {exc}")
 
 
 app.include_router(events_router)
@@ -158,8 +193,14 @@ async def health_check():
     return {"status": "ok"}
 
 
+@app.get("/api/detectors")
+async def detectors_status(_admin: UserModel = Depends(require_admin)):
+    """Report each detector's weights, availability, and operating mode."""
+    return detector_status()
+
+
 @app.get("/config-check")
-async def config_check():
+async def config_check(_admin: UserModel = Depends(require_admin)):
     """
     Verifies .env values are being read correctly.
     Does NOT expose the actual bot token — only whether it's set.
@@ -178,29 +219,54 @@ async def config_check():
         "telegram_chat_id_configured": bool(
             settings.TELEGRAM_CHAT_ID and settings.TELEGRAM_CHAT_ID != "your_chat_id_here"
         ),
+        "detectors": detector_status()["detectors"],
     }
 
 
+@app.get("/api/media/{folder}/{filename}")
+async def serve_media(
+    folder: str,
+    filename: str,
+    _user: UserModel = Depends(get_current_user_media),
+):
+    """Serve screenshots and uploaded media to authenticated users only.
+
+    Accepts ``?access_token=``/``?token=`` so ``<img>``/``<video>`` tags can
+    fetch evidence without custom headers.
+    """
+    base_dir = _MEDIA_DIRS.get(folder)
+    if base_dir is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    path = (base_dir / filename).resolve()
+    if not path.is_relative_to(base_dir.resolve()) or not path.is_file():
+        raise HTTPException(status_code=404, detail="Media not found")
+    return FileResponse(path)
+
+
 @app.get("/video_feed")
-async def video_feed():
+async def video_feed(_user: UserModel = Depends(get_current_user_media)):
     """
     Live webcam MJPEG stream. Embed with:
         <img src="/video_feed">
-    Uses a shared webcam handle so multiple viewers don't each try to
-    open the camera device separately.
+    Uses a shared monitored webcam so all viewers watch the same
+    broadcast frames and share one inference workload.
     """
     try:
-        stream = WebcamManager.get_stream(source=0)
+        worker = WebcamManager.get_stream(
+            source=0,
+            detector_manager=get_detector_manager(),
+            event_manager=_event_manager,
+        )
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=f"Webcam unavailable: {e}")
 
     def stream_frames():
         try:
-            yield from processed_mjpeg_frames(stream, source="webcam")
+            yield from worker.subscribe()
         finally:
             # Closing/removing the <img> causes the request to disconnect.
             # Always release this client's camera lease in that case.
-            WebcamManager.release_client(stream)
+            WebcamManager.release_client(worker)
 
     return StreamingResponse(
         stream_frames(),
@@ -209,7 +275,7 @@ async def video_feed():
 
 
 @app.post("/stop_webcam")
-async def stop_webcam():
+async def stop_webcam(_user: UserModel = Depends(get_current_user_media)):
     """Immediately release the shared webcam device."""
     WebcamManager.release()
     _event_manager.debouncer.reset(source="webcam")
@@ -217,22 +283,30 @@ async def stop_webcam():
 
 
 @app.post("/upload")
-async def upload_video(file: UploadFile = File(...)):
+async def upload_video(
+    request: Request,
+    file: UploadFile = File(...),
+    _user: UserModel = Depends(get_current_user_media),
+):
     """
     Accepts a video or image upload and returns a stream URL for it.
     """
+    enforce_upload_rate_limit(request.client.host if request.client else "unknown")
     filename = await save_uploaded_file(file)
     return {"filename": filename, "stream_url": f"/video_feed/uploaded/{filename}"}
 
 
 @app.get("/uploads")
-async def uploads_list():
+async def uploads_list(_user: UserModel = Depends(get_current_user_media)):
     """Lists previously uploaded media available for analysis."""
     return {"files": list_uploaded_files()}
 
 
 @app.get("/video_feed/uploaded/{filename}")
-async def video_feed_uploaded(filename: str):
+async def video_feed_uploaded(
+    filename: str,
+    _user: UserModel = Depends(get_current_user_media),
+):
     """
     Streams a previously uploaded video file as MJPEG, throttled to a
     realistic playback rate (uploaded files would otherwise stream as

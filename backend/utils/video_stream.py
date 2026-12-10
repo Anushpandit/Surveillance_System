@@ -111,44 +111,202 @@ class VideoStream:
             pass
 
 
+class MonitoredSource:
+    """Single-reader broadcast video source with built-in detection.
+
+    One daemon thread owns the ``cv2.VideoCapture``. Every captured frame is
+    optionally run through the detector pipeline once, JPEG-encoded once, and
+    broadcast to every subscriber — so multiple viewers share the same frames
+    and the same inference workload instead of competing for ``read()`` calls
+    or duplicating inference. Detection keeps running with zero subscribers,
+    which is what makes unattended camera monitoring work.
+    """
+
+    def __init__(
+        self,
+        source: Union[int, str],
+        source_label: str,
+        detector_manager=None,
+        event_manager=None,
+        frame_skip: Optional[int] = None,
+        target_fps: Optional[float] = None,
+        reconnect_attempts: int = 3,
+        reconnect_delay: float = 2.0,
+    ):
+        self.source = source
+        self.source_label = source_label
+        self._detector_manager = detector_manager
+        self._event_manager = event_manager
+        self._frame_skip = frame_skip
+        self._target_fps = target_fps
+        self._reconnect_attempts = reconnect_attempts
+        self._reconnect_delay = reconnect_delay
+        self._stop = threading.Event()
+        self._cond = threading.Condition()
+        self._latest_chunk: Optional[bytes] = None
+        self._seq = 0
+        self._thread: Optional[threading.Thread] = None
+        self.alive = False
+        self.last_error: Optional[str] = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self.alive = True
+        self._thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name=f"monitor-{self.source_label}",
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        stream: Optional[VideoStream] = None
+        failures = 0
+        frame_interval = (1.0 / self._target_fps) if self._target_fps else 0.0
+        try:
+            while not self._stop.is_set():
+                if stream is None or not stream.is_opened():
+                    try:
+                        stream = VideoStream(
+                            source=self.source, frame_skip=self._frame_skip
+                        )
+                    except RuntimeError as exc:
+                        self.last_error = str(exc)
+                        failures += 1
+                        if failures > self._reconnect_attempts:
+                            break
+                        self._stop.wait(self._reconnect_delay)
+                        continue
+                    failures = 0
+
+                success, frame, should_process = stream.read()
+                if not success:
+                    stream.release()
+                    stream = None
+                    self.last_error = "frame read failed"
+                    failures += 1
+                    if failures > self._reconnect_attempts:
+                        break
+                    self._stop.wait(self._reconnect_delay)
+                    continue
+                failures = 0
+
+                if should_process and self._detector_manager is not None:
+                    try:
+                        detections = self._detector_manager.detect_all(frame)
+                        if detections and self._event_manager is not None:
+                            self._event_manager.process_detections(
+                                frame, detections, source=self.source_label
+                            )
+                            frame = self._detector_manager.draw_all(frame, detections)
+                    except Exception as exc:
+                        # Detection failure must not terminate the stream.
+                        print(
+                            f"[Detection] Failed to process "
+                            f"{self.source_label}: {exc}"
+                        )
+
+                ok, buffer = cv2.imencode(".jpg", frame)
+                if ok:
+                    chunk = (
+                        b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                        + buffer.tobytes() + b"\r\n"
+                    )
+                    with self._cond:
+                        self._latest_chunk = chunk
+                        self._seq += 1
+                        self._cond.notify_all()
+                if frame_interval:
+                    self._stop.wait(frame_interval)
+        finally:
+            if stream is not None:
+                stream.release()
+            self.alive = False
+            with self._cond:
+                self._cond.notify_all()
+
+    def subscribe(self):
+        """Yield MJPEG chunks as produced; one copy per subscriber.
+
+        Terminates when the worker stops. Subscribing is cheap — frames are
+        encoded once by the worker, not per client.
+        """
+        seen = 0
+        while True:
+            with self._cond:
+                while (
+                    self._seq == seen
+                    and self.alive
+                    and not self._stop.is_set()
+                ):
+                    self._cond.wait(timeout=30)
+                if self._seq == seen:
+                    # Worker stopped and no new frame arrived.
+                    return
+                chunk = self._latest_chunk
+                seen = self._seq
+            if chunk is not None:
+                yield chunk
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+
+
 class WebcamManager:
-    """
-    Manages a single shared webcam VideoStream so multiple dashboard
-    clients viewing the live feed don't each open a separate camera
-    handle (which would fail on most hardware).
-    """
-    _instance: Optional[VideoStream] = None
+    """On-demand monitored webcam shared by all dashboard viewers."""
+
+    _worker: Optional[MonitoredSource] = None
     _lock = threading.Lock()
     _clients = 0
 
     @classmethod
-    def get_stream(cls, source: Union[int, str] = 0) -> VideoStream:
+    def get_stream(
+        cls,
+        source: Union[int, str] = 0,
+        detector_manager=None,
+        event_manager=None,
+    ) -> MonitoredSource:
         with cls._lock:
-            if cls._instance is None or not cls._instance.is_opened():
-                cls._instance = VideoStream(source=source)
+            if cls._worker is None or not cls._worker.alive:
+                cls._worker = MonitoredSource(
+                    source=source,
+                    source_label="webcam",
+                    detector_manager=detector_manager,
+                    event_manager=event_manager,
+                )
+                try:
+                    cls._worker.start()
+                except RuntimeError:
+                    cls._worker = None
+                    raise
                 cls._clients = 0
             cls._clients += 1
-            return cls._instance
+            return cls._worker
 
     @classmethod
-    def release_client(cls, stream: Optional[VideoStream] = None):
-        """Release one HTTP client and close the camera when none remain."""
+    def release_client(cls, worker: Optional[MonitoredSource] = None):
+        """Release one HTTP client and stop the webcam when none remain."""
         with cls._lock:
-            if cls._instance is None or (stream is not None and stream is not cls._instance):
+            if cls._worker is None or (
+                worker is not None and worker is not cls._worker
+            ):
                 return
-
             cls._clients = max(0, cls._clients - 1)
             if cls._clients == 0:
-                cls._instance.release()
-                cls._instance = None
+                cls._worker.stop()
+                cls._worker = None
 
     @classmethod
     def release(cls):
-        """Force-release the shared webcam, for application shutdown."""
+        """Force-stop the shared webcam worker."""
         with cls._lock:
-            if cls._instance is not None:
-                cls._instance.release()
-                cls._instance = None
+            if cls._worker is not None:
+                cls._worker.stop()
+                cls._worker = None
             cls._clients = 0
 
 
@@ -159,45 +317,61 @@ def resolve_source(source_str: str):
 
 
 class CameraStreamManager:
-    """Manage shared streams for multiple named camera sources."""
+    """Manage continuously monitored camera workers keyed by camera id.
 
-    _streams: dict[int, VideoStream] = {}
-    _clients: dict[int, int] = {}
+    Workers keep running with zero viewers so detection is independent of
+    whether anyone is watching the feed.
+    """
+
+    _workers: dict[int, MonitoredSource] = {}
     _lock = threading.Lock()
 
     @classmethod
-    def get_stream(cls, camera_id: int, source) -> VideoStream:
-        """Return or open the shared stream for a camera."""
+    def get_worker(
+        cls,
+        camera_id: int,
+        source,
+        source_label: Optional[str] = None,
+        detector_manager=None,
+        event_manager=None,
+    ) -> MonitoredSource:
+        """Return (starting if necessary) the monitored worker for a camera."""
 
         with cls._lock:
-            stream = cls._streams.get(camera_id)
-            if stream is None or not stream.is_opened():
-                stream = VideoStream(source=source)
-                cls._streams[camera_id] = stream
-                cls._clients[camera_id] = 0
-            cls._clients[camera_id] = cls._clients.get(camera_id, 0) + 1
-            return stream
+            worker = cls._workers.get(camera_id)
+            if worker is None or not worker.alive:
+                worker = MonitoredSource(
+                    source=source,
+                    source_label=source_label or f"camera:{camera_id}",
+                    detector_manager=detector_manager,
+                    event_manager=event_manager,
+                    target_fps=25,
+                )
+                cls._workers[camera_id] = worker
+                worker.start()
+            return worker
 
     @classmethod
-    def release_client(cls, camera_id: int, stream: VideoStream | None = None) -> None:
-        """Release one client and close the stream when unused."""
-
+    def is_running(cls, camera_id: int) -> bool:
         with cls._lock:
-            current = cls._streams.get(camera_id)
-            if current is None or (stream is not None and current is not stream):
-                return
-            cls._clients[camera_id] = max(0, cls._clients.get(camera_id, 0) - 1)
-            if cls._clients[camera_id] == 0:
-                current.release()
-                cls._streams.pop(camera_id, None)
-                cls._clients.pop(camera_id, None)
+            worker = cls._workers.get(camera_id)
+            return bool(worker and worker.alive)
 
     @classmethod
     def release(cls, camera_id: int) -> None:
-        """Force-release one camera stream."""
+        """Stop and drop a camera worker (disable/delete paths)."""
 
         with cls._lock:
-            stream = cls._streams.pop(camera_id, None)
-            cls._clients.pop(camera_id, None)
-            if stream is not None:
-                stream.release()
+            worker = cls._workers.pop(camera_id, None)
+        if worker is not None:
+            worker.stop()
+
+    @classmethod
+    def stop_all(cls) -> None:
+        """Stop every camera worker (application shutdown)."""
+
+        with cls._lock:
+            workers = list(cls._workers.values())
+            cls._workers.clear()
+        for worker in workers:
+            worker.stop()

@@ -23,7 +23,7 @@ def _event_response(event):
 
     payload = event.to_dict()
     if event.screenshot_path:
-        payload["screenshot_url"] = "/media/screenshots/" + quote(
+        payload["screenshot_url"] = "/api/media/screenshots/" + quote(
             event.screenshot_path, safe=""
         )
     else:
@@ -40,6 +40,8 @@ def list_events(
     max_confidence: float | None = Query(None, ge=0.0, le=1.0),
     reviewed: bool | None = None,
     source: str | None = None,
+    status: str | None = Query(None, pattern="^(new|acknowledged|resolved)$"),
+    severity: str | None = Query(None, pattern="^(low|medium|high|critical)$"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -56,6 +58,8 @@ def list_events(
         max_confidence=max_confidence,
         reviewed=reviewed,
         source=source,
+        status=status,
+        severity=severity,
         skip=skip,
         limit=limit,
     )
@@ -69,6 +73,8 @@ def list_events(
             max_confidence=max_confidence,
             reviewed=reviewed,
             source=source,
+            status=status,
+            severity=severity,
         ),
         "skip": skip,
         "limit": limit,
@@ -194,6 +200,48 @@ def review_event(
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     return _event_response(event)
+
+
+@router.patch("/{event_id}/acknowledge")
+def acknowledge(
+    event_id: int,
+    db: Session = Depends(get_db),
+    _user: UserModel = Depends(get_current_user),
+):
+    """Acknowledge a new incident. Idempotent."""
+
+    event = crud.acknowledge_event(db, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return _event_response(event)
+
+
+@router.patch("/{event_id}/resolve")
+def resolve(
+    event_id: int,
+    db: Session = Depends(get_db),
+    _user: UserModel = Depends(get_current_user),
+):
+    """Resolve an incident (implies acknowledgement). Idempotent."""
+
+    event = crud.resolve_event(db, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return _event_response(event)
+
+
+@router.get("/{event_id}/notifications")
+def event_notifications(
+    event_id: int,
+    db: Session = Depends(get_db),
+    _user: UserModel = Depends(get_current_user),
+):
+    """Notification delivery ledger for one incident (history + outcomes)."""
+
+    if crud.get_event_by_id(db, event_id) is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    rows = crud.get_notifications_for_event(db, event_id)
+    return {"event_id": event_id, "total": len(rows), "notifications": [r.to_dict() for r in rows]}
 
 
 @router.delete("/{event_id}")

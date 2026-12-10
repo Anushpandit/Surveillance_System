@@ -24,6 +24,9 @@ class ViolenceDetector(BaseDetector):
         self.frame_buffer = deque(maxlen=WINDOW_SIZE)
         self.model = None
         self.using_custom_weights = False
+        # No violence model exists yet — report honestly rather than pretend.
+        self.available = False
+        self.mode = "stub"
         if CUSTOM_WEIGHTS.exists():
             self._load_model()
         else:
@@ -33,6 +36,8 @@ class ViolenceDetector(BaseDetector):
         # Replace with the architecture used to train violence.pt.
         # Keeping this hook isolated makes the temporal pipeline model-agnostic.
         self.using_custom_weights = True
+        self.available = True
+        self.mode = "custom"
 
     def detect(self, frame) -> List[Detection]:
         self.frame_buffer.append(cv2.resize(frame, FRAME_RESIZE))

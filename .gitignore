@@ -32,3 +32,5 @@ data/Accident_detect_dataset/.DS_Store
 
 # OS
 .DS_Store
+*.db-wal
+*.db-shm

@@ -14,6 +14,7 @@ class SecurityEvent:
     screenshot_path: str = ""
     label: str = ""
     bbox: Optional[Tuple[int, int, int, int]] = None
+    event_id: Optional[int] = None  # populated after DB persistence
 
     def to_dict(self):
         return {

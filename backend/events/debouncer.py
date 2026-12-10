@@ -16,6 +16,10 @@ class Debouncer:
         )
         self._last_fired: Dict[Tuple[str, str], float] = {}
         self._lock = threading.Lock()
+        # Largest cooldown seen; entries older than this can never block a
+        # future check and are evicted to keep the map bounded.
+        self._evict_horizon = float(self.cooldown_seconds)
+        self._evict_threshold = 512
 
     def should_fire(
         self, source: str, event_type: str, cooldown_seconds: Optional[int] = None
@@ -27,6 +31,13 @@ class Debouncer:
         key = (source, event_type)
         now = time.time()
         with self._lock:
+            self._evict_horizon = max(self._evict_horizon, float(cooldown))
+            if len(self._last_fired) > self._evict_threshold:
+                cutoff = now - self._evict_horizon
+                for old_key in [
+                    k for k, t in self._last_fired.items() if t < cutoff
+                ]:
+                    del self._last_fired[old_key]
             last_time = self._last_fired.get(key, 0.0)
             if now - last_time < cooldown:
                 return False

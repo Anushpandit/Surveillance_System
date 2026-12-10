@@ -5,10 +5,16 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from backend.auth.dependencies import get_current_user, require_admin
+from backend.auth.dependencies import (
+    get_current_user,
+    get_current_user_media,
+    require_admin,
+)
 from backend.auth.models import UserModel
 from backend.database import camera_crud
 from backend.database.database import get_db
+from backend.detection.shared import get_detector_manager
+from backend.events.shared import shared_event_manager
 from backend.utils.video_stream import CameraStreamManager, resolve_source
 
 router = APIRouter(prefix="/api/cameras", tags=["cameras"])
@@ -57,6 +63,14 @@ def set_active(
     updated = camera_crud.set_camera_active(db, camera, active)
     if not active:
         CameraStreamManager.release(camera_id)
+    else:
+        CameraStreamManager.get_worker(
+            camera_id,
+            resolve_source(camera.source),
+            source_label=camera.name or f"camera:{camera_id}",
+            detector_manager=get_detector_manager(),
+            event_manager=shared_event_manager,
+        )
     return updated.to_dict()
 
 
@@ -80,7 +94,7 @@ def remove_camera(
 def camera_feed(
     camera_id: int,
     db: Session = Depends(get_db),
-    _user: UserModel = Depends(get_current_user),
+    _user: UserModel = Depends(get_current_user_media),
 ):
     """Stream an active configured camera as MJPEG."""
 
@@ -90,14 +104,17 @@ def camera_feed(
     if not camera.active:
         raise HTTPException(status_code=409, detail="Camera is inactive")
     try:
-        stream = CameraStreamManager.get_stream(camera_id, resolve_source(camera.source))
+        worker = CameraStreamManager.get_worker(
+            camera_id,
+            resolve_source(camera.source),
+            source_label=camera.name or f"camera:{camera_id}",
+            detector_manager=get_detector_manager(),
+            event_manager=shared_event_manager,
+        )
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=f"Camera unavailable: {exc}") from exc
 
-    def frames():
-        try:
-            yield from stream.mjpeg_frames(target_fps=25)
-        finally:
-            CameraStreamManager.release_client(camera_id, stream)
-
-    return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+    return StreamingResponse(
+        worker.subscribe(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
