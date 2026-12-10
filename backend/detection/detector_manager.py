@@ -2,6 +2,7 @@
 
 from typing import List
 
+from backend.config import settings
 from backend.detection.accident_detector import AccidentDetector
 from backend.detection.base_detector import Detection
 from backend.detection.fire_smoke_detector import FireSmokeDetector
@@ -30,18 +31,28 @@ class DetectorManager:
         # accident prediction, an overlapping weapon finding is more specific
         # and should win over the accident model's common armed-group error.
         frame_area = frame.shape[0] * frame.shape[1]
-        strong_weapon = any(d.confidence >= 0.05 for d in weapon_detections)
+        max_weapon_confidence = max(
+            (d.confidence for d in weapon_detections), default=0.0
+        )
+        max_accident_confidence = max(
+            (d.confidence for d in accident_detections), default=0.0
+        )
+        strong_weapon = max_weapon_confidence >= 0.05
+        moderate_weapon_scene = (
+            max_weapon_confidence >= settings.WEAPON_ALERT_CONFIDENCE_THRESHOLD
+            and max_accident_confidence < 0.80
+        )
         broad_accident = any(
             d.bbox is not None
             # Scene-level accident predictions commonly cover the damaged
             # vehicle and surrounding roadway, but not necessarily the full
             # frame.  This also prevents low-confidence weapon boxes on car
             # parts from masking a crash prediction.
-            and self._box_area(d.bbox) >= frame_area * 0.25
+            and self._box_area(d.bbox) >= frame_area * 0.10
             and d.confidence >= 0.55
             for d in accident_detections
         )
-        if strong_weapon:
+        if strong_weapon or moderate_weapon_scene:
             # Clear weapon evidence is more specific than the accident
             # model's borderline scene-level false positive.
             detections.extend(weapon_detections)
@@ -57,7 +68,17 @@ class DetectorManager:
                     for weapon in weapon_detections
                 )
             )
-        return detections
+        # Keep weak weapon candidates available during the arbitration above,
+        # but do not render or expose them as final detections. This prevents
+        # tiny weapon boxes from appearing on ordinary accident scenes.
+        return [
+            detection
+            for detection in detections
+            if (
+                detection.event_type != "weapon"
+                or detection.confidence >= settings.WEAPON_ALERT_CONFIDENCE_THRESHOLD
+            )
+        ]
 
     @staticmethod
     def _box_area(box):

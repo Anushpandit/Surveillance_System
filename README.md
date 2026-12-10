@@ -113,6 +113,8 @@ camera administration, and settings updates require the `admin` role.
 - Video inference uses frame skipping to reduce processing cost.
 - Uploaded images are analyzed once and returned as JPEG.
 - Uploads are validated by extension and capped at 500MB by default.
+- Detection overlays are generated once and reused for event screenshots, so
+  the dashboard image and Telegram evidence image show the same result.
 - Accident detection loads the trained model from:
 
 ```text
@@ -128,6 +130,17 @@ data/Weapon_detect/best.pt
 - Set `WEAPON_MODEL_PATH` in `.env` to override the weapon model path.
 - Set `WEAPON_CONFIDENCE_THRESHOLD` in `.env` to adjust the weapon detector
   cutoff.
+- Set `WEAPON_ALERT_CONFIDENCE_THRESHOLD` to control the minimum confidence
+  used for displayed and notified weapon detections. The default is `0.015`.
+  Very weak weapon candidates are retained internally for detector arbitration
+  but are not rendered or sent as alerts.
+
+- Weapon and accident detections are arbitrated together. Compact,
+  high-confidence horizontal weapon boxes are preserved; large,
+  medium-confidence regions are rejected because they commonly come from
+  vehicles, shelves, or other background structures. Strong accident scenes
+  suppress weak weapon candidates so crash images do not generate weapon
+  alerts.
 
 - Authentication is provided under `/auth` with JWT bearer tokens. Configure
   `JWT_SECRET_KEY` in `.env` before deployment. Public registration creates a
@@ -140,7 +153,7 @@ data/Weapon_detect/best.pt
   development because no email provider is configured. Connect SMTP, SES, or
   another mail provider before production use.
 
-- Telegram alerts are sent by the synchronous listener in
+- Telegram alerts are queued and delivered by the notification worker in
   `backend/telegram_bot/alert_sender.py`. Set `TELEGRAM_BOT_TOKEN` and
   `TELEGRAM_CHAT_ID` in `.env`; alerts include the event screenshot when it is
   available and fall back to a text message otherwise. Test the credentials
@@ -164,6 +177,18 @@ Password reset currently logs the one-time token at INFO level because no email
 provider is configured. Configure SMTP, SES, or another mail provider before
 using password reset in production. Keep `.env` and model weights out of source
 control unless they are intentionally public.
+
+### Detection troubleshooting
+
+- If a crash is labeled as a weapon, confirm the backend was restarted after
+  changing detector settings and upload the original image again. Previously
+  generated events are not reclassified automatically.
+- If a genuine weapon is labeled as an accident, inspect the confidence and
+  bounding box. The weapon model must produce a candidate; threshold changes
+  cannot recover an object that the model does not detect. Retrain or replace
+  `data/Weapon_detect/best.pt` for persistent misses.
+- For Telegram delivery, send `/start` to the bot, verify the chat ID, and
+  check the backend log for notification delivery or retry messages.
 
 ## Project Structure
 

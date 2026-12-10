@@ -73,7 +73,7 @@ class Settings:
         os.getenv("WEAPON_CONFIDENCE_THRESHOLD", 0.0015)
     )
     WEAPON_ALERT_CONFIDENCE_THRESHOLD: float = float(
-        os.getenv("WEAPON_ALERT_CONFIDENCE_THRESHOLD", 0.05)
+        os.getenv("WEAPON_ALERT_CONFIDENCE_THRESHOLD", 0.015)
     )
     # The accident model is trained on a harder, scene-level dataset and
     # commonly produces useful detections just below the global threshold.

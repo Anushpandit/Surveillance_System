@@ -61,10 +61,22 @@ class WeaponDetector(BaseDetector):
                 box_width = x2 - x1
                 box_height = y2 - y1
                 global_x1 = x1 + start
+                box_area = box_width * box_height
                 # Very low thresholds expose large ground/watermark boxes.
                 # Keep person/weapon-shaped candidates and discard those
                 # tiny or unusually wide regions.
-                if box_width < 12 or box_height < 24 or box_width >= box_height * 0.75:
+                if box_width < 12 or box_height < 24:
+                    continue
+                # A weapon should normally be a localized object.  Large
+                # medium-confidence regions are usually vehicles, people, or
+                # scene-level artifacts mislabeled by the weapon model.
+                if confidence < 0.80 and box_area >= frame.shape[0] * frame.shape[1] * 0.20:
+                    continue
+                # Real firearms are often held horizontally.  Preserve those
+                # when the model is confident, but reject low-confidence
+                # horizontal regions that commonly come from cars, shelves,
+                # and other background structures in accident frames.
+                if confidence < 0.20 and box_width >= box_height * 0.75:
                     continue
                 # A low-confidence, near-edge box spanning much of the
                 # image height is typically a pillar or other background
